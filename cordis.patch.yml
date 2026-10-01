@@ -1,0 +1,16 @@
+# dsh-self-restart - the Loader rows this bundle contributes.
+#
+# This file is the whole reason the package installs as a bundle: DSH reads
+# `dsh.bundle.patch` from package.json, applies these rows to the active profile,
+# and then loads the package by name. Install it from the in-app Plugins page or
+# with `plugin_manager install_bundle`; never hand-edit the profile's own patch.
+#
+# The `config:` block below is this plugin's settings. Every field is optional; an
+# empty object means "use the defaults". Settings can also live in a JSON file
+# outside this repository, at
+# <DSH_HOME>/plugin-data/dsh-self-restart/config.json, which is re-read while DSH
+# runs - see README.md > Configuration for the full list.
+- insert:
+    - id: dsh-self-restart
+      name: 'dsh-self-restart'
+      config: {}

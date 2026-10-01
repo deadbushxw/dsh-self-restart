@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-self-restart",
+    "description": "Restart DSH from a tool call and continue in the same conversation, with a page-reload entry point for the desktop build."
+  }
+}

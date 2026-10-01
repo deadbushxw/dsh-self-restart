@@ -1,0 +1,27 @@
+# Attributes that keep the published tree byte-stable for every clone.
+#
+# The PowerShell scripts under tools/ are deliberately ASCII-only, so they need no
+# byte-order mark: they are plain UTF-8 without one, and that is exactly what
+# Windows PowerShell 5.1 and PowerShell 7 both read correctly when no BOM is
+# present *and* the file contains no non-ASCII byte. A test asserts that property
+# (`test/boundary.test.mjs`), because the moment a non-ASCII character appears in
+# one of them the BOM stops being optional.
+#
+# Line endings are normalised to LF in the repository and checked out as CRLF for
+# the scripts Windows runs, which is what its script host expects.
+* text=auto
+
+*.ps1 text eol=crlf
+*.mjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+
+# Binary assets: never diff, never convert.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.zip binary

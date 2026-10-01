@@ -1,0 +1,114 @@
+# =============================================================================
+# dsh-self-restart - what must never enter this public repository
+# =============================================================================
+#
+# The rule this file enforces, in one sentence: the published tree contains
+# source code, tests, tooling and documentation, and nothing else - and in
+# particular no trace of the machine a restart was tested on.
+#
+# That last part matters more here than in a typical plugin, because this plugin
+# exists to *close and relaunch the running application*. Everything it observes
+# while doing that is local evidence: process ids, session ids, absolute install
+# paths, the working directory of a session, the content of a receipt. None of
+# it belongs in a commit, and all of it is kept out by the rules below.
+#
+#   1. internal planning notes - quote the absolute directories of the machine
+#                                they were written on
+#   2. restart evidence        - tickets, receipts, logs, boot records and any
+#                                other artefact produced by an actual restart
+#   3. runtime state           - the plugin's own data directory, outside any
+#                                clone, ignored here as a second line of defence
+#   4. dependencies and builds - reproducible from package.json, noise in a diff
+#   5. credentials and env     - never, under any circumstance
+#
+# `npm run verify-boundary` re-checks the tracked set against these rules and
+# fails on anything that looks like a local absolute path, a restart artefact or
+# a secret. Run it before every push.
+
+# --- 1. internal planning notes ---------------------------------------------
+# DESIGN.md quotes this machine's directory layout and the absolute paths of the
+# evidence it cites. Keep it locally, or rewrite it without machine paths, before
+# publishing it.
+/DESIGN.md
+/docs/
+/research/
+/notes/
+
+# --- 2. restart evidence ------------------------------------------------------
+# A ticket directory is written by the plugin at runtime, but a developer who
+# runs the plugin from inside the clone (or copies a directory back for diagnosis)
+# would otherwise commit exactly the material this boundary exists to exclude.
+/restarts/
+/plugin-data/
+ticket.json
+ready.json
+receipt.json
+delivered.json
+boot.json
+ui-reload.json
+restarter.log
+job-probe.json
+# Any *.jsonl trace a debugging session leaves behind.
+*.jsonl
+*.log
+
+# --- 3. runtime state ---------------------------------------------------------
+# The plugin writes nothing into its own directory: all runtime state lives under
+# <DSH_HOME>/plugin-data/dsh-self-restart/, outside any clone. These patterns are
+# a second line of defence for a hand-copied file.
+/config.json
+/config.local.json
+/secrets.json
+npm-debug.log*
+yarn-error.log*
+
+# --- 4. dependencies, builds, lockfiles --------------------------------------
+# Installation is owned by DSH's `install_bundle` (pnpm). A second, npm-authored
+# lockfile here would only describe a different resolver and create drift.
+node_modules/
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+.npm/
+.pnpm-store/
+coverage/
+dist/
+build/
+*.tsbuildinfo
+
+# --- 5. credentials and local environment ------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+.credentials.yaml
+credentials.json
+secrets.yaml
+
+# --- 6. editor and OS noise ---------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# --- 7. local scratch and backups --------------------------------------------
+# Profile backups and rollback material produced while installing the bundle.
+*.bak
+*.bak-*
+*.orig
+*.rej
+/.dsh-tmp/
+/tmp/
+# Where the test suite puts its fixtures when the platform refuses to create a
+# directory under the system temporary directory. Removed after every run; ignored
+# so an interrupted run cannot leave anything behind in a commit.
+/.test-tmp/
