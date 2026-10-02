@@ -45,7 +45,7 @@ test('the manifest describes a bundle that DSH can actually install', () => {
   assert.equal(pkg.exports['./package.json'], './package.json');
   assert.equal(typeof pkg.icon, 'string');
   assert.equal(existsSync(join(ROOT, pkg.icon)), true, 'a declared icon must exist');
-  for (const entry of ['lib', 'tools', 'locale', 'cordis.patch.yml', 'icon.svg', 'README.md', 'README.zh.md', 'LICENSE']) {
+  for (const entry of ['lib', 'tools', 'locale', 'cordis.patch.yml', 'icon.svg', 'README.md', 'README.en.md', 'LICENSE']) {
     assert.ok(pkg.files.includes(entry), `${entry} must be in files[]`);
   }
 });
@@ -205,7 +205,7 @@ test('the scripts a reader is told to run exist', () => {
   assert.equal(existsSync(join(ROOT, 'tools', 'verify-fresh-clone.mjs')), true);
   assert.equal(existsSync(join(ROOT, 'tools', 'job-probe.ps1')), true);
   assert.equal(existsSync(join(ROOT, 'tools', 'restarter.ps1')), true);
-  assert.equal(existsSync(join(ROOT, 'README.zh.md')), true);
+  assert.equal(existsSync(join(ROOT, 'README.en.md')), true);
   assert.equal(existsSync(join(ROOT, 'LICENSE')), true);
 });
 
