@@ -233,12 +233,19 @@ One directory per restart, under `%DSH_HOME%\plugin-data\dsh-self-restart\restar
 | `ready.json` | the Host half, once the session is flushed | the readiness gate: "it is safe to kill me now" |
 | `restarter.log` | the restarter, append-only | the execution trail, one JSON line per step |
 | `receipt.json` | the restarter, at the end | the outcome: `done` or `failed`, and why |
-| `boot.json` | the next generation's Host half | the proof that a new process generation started |
-| `delivered.json` | the next generation's Host half | the proof that the resume message was admitted |
+| `boot.json` | whichever Host half delivers the resume message - always the one running now | the proof of which process generation spoke: its pid, its start time, its module hashes, and the pid of any earlier record it replaced |
+| `delivered.json` | the Host half that admitted the message | the proof that the resume message was admitted |
 
 Every write is "temporary file, flush, rename", so a reader never sees half a
 ticket. The restarter only ever appends. A ticket is self-describing: `read` and
 `bash` are enough to inspect a failed restart, with the plugin offline.
+
+`boot.json` is rewritten by every delivery attempt, unconditionally, and the pid it
+replaced is kept as `previousHostPid`. That is deliberate: a record that "first
+writer wins" is written by whichever generation gets there first, and the one about
+to be replaced can get there first on its way out. A record whose `hostPid` equals
+the ticket's own `hostPid` is the honest answer "no new generation is speaking" -
+and the restarter treats such a record as no proof at all, and keeps waiting.
 
 ### Why the restarter has to be created outside DSH
 
@@ -506,6 +513,29 @@ knows its predecessor's tail may be missing.
 `receipt.json` says `failed` with the reason. The usual causes are a wrong
 `restart.appPath`, or a single-instance handoff because something still held the
 port.
+
+**The restart is running, but you can see no window for it.**
+Correct and deliberate. The restarter is a PowerShell, and a console window is a
+thing a person can close or Ctrl+C - either of which kills the restart between "DSH
+was asked to close" and "DSH was started again", leaving the application down with
+no relaunch. So the window is asked to be hidden twice over: the creating primitive
+passes a `Win32_ProcessStartup` with `ShowWindow = 0`, and the launch arguments
+carry `-WindowStyle Hidden`. Both were measured on Windows 11: on the same WMI
+primitive, the created process reports `IsWindowVisible() = true` without the
+startup record and `false` with it, and the restarter's own `identity` trail line
+records `consoleWindowVisible` for the restart that actually ran. If you ever do see
+that window, leave it alone - the restart is mid-flight, and the trail will say which
+of the two hiding layers did not apply on this machine.
+
+**The resume message arrives late, or the Host answers `restart-in-flight`.**
+Correct and deliberate. The generation that armed the restart is not allowed to
+report its outcome while the restarter it created is still running: it would say
+"this did not happen" about a restart that is happening right now, and it would
+consume the ticket, so the generation that actually loads the new code would never
+get to speak. The attempt writes `delivery-deferred` to the trail, writes nothing
+else, and leaves the ticket pending; the watchdog and the page retry. Once the
+restarter is gone the same generation may report "it did not happen" - that is the
+failure this exception exists for.
 
 **The restart happened but no message appeared in the conversation.**
 Call `dsh_selfcheck`: it reports the restarter's phase and whether a boot record

@@ -19,8 +19,8 @@ import { join } from 'node:path';
 import test, { after } from 'node:test';
 
 import { CHANNEL } from '../lib/channel.js';
-import { apply } from '../lib/index.js';
-import { FILES, writeJsonAtomic } from '../lib/ticket.js';
+import { RESTARTER_GONE_WAIT_MS, apply, processAlive, restarterArgs, restarterBudgetMs } from '../lib/index.js';
+import { FILES, appendJsonLine, writeJsonAtomic } from '../lib/ticket.js';
 import { cleanupTempDirs, makeTempDir, recordingLogger, ticket } from './helpers.mjs';
 
 after(cleanupTempDirs);
@@ -726,6 +726,154 @@ test('a delivery that the session refuses is reported, and the ticket stays for 
   // fallback layer able to fix a transient refusal.
   const status = await callRoute(captured, 'status', {});
   assert.deepEqual(status.body.result.value.undeliveredTickets, [staged.ticketId]);
+});
+
+test('a boot record left behind by the replaced generation cannot make a real restart report itself as unchanged', async () => {
+  // The exact failure this plugin was fixed for: the generation about to be
+  // replaced delivered its own ticket on the way out and wrote its own boot
+  // record, so every later reader - including the resume message - saw "the ticket
+  // names the running process and the boot record agrees" about a restart that
+  // really happened.
+  const captured = mount();
+  const replacedHostPid = 22412;
+  const { dir, ticket: staged } = stageTicket(captured, { ticketId: '20261001T221500-0010', hostPid: replacedHostPid });
+  writeJsonAtomic(join(dir, FILES.boot), {
+    v: 1,
+    ticketId: staged.ticketId,
+    bootedAt: Date.now() - 5_000,
+    hostPid: replacedHostPid,
+    startedAt: Date.now() - 900_000,
+  });
+
+  const retry = await callRoute(captured, 'deliverRetry', { ticketId: staged.ticketId });
+  assert.equal(retry.body.result.ok, true);
+
+  // The record now describes the process that delivered, and it names what it
+  // replaced instead of losing it.
+  const boot = JSON.parse(readFileSync(join(dir, FILES.boot), 'utf8'));
+  assert.equal(boot.hostPid, process.pid, 'the boot record must belong to the generation that spoke');
+  assert.equal(boot.previousHostPid, replacedHostPid, 'what it overwrote is evidence, not noise');
+  assert.equal(boot.rewrote, true);
+
+  const text = captured.prompts[0].request.content[0].text;
+  assert.match(text, new RegExp(`was ${replacedHostPid} -> now ${process.pid}`), 'the message must name both generations');
+  assert.equal(/unchanged/.test(text), false, 'a restart that happened must never read as unchanged');
+  assert.equal(/did NOT happen/.test(text), false);
+});
+
+test('the generation that armed a restart does not report its outcome while the restarter is alive', async () => {
+  // The other half of the same defect: the doomed generation can win the race and
+  // deliver the ticket itself, saying "this did not happen" about a restart that
+  // is happening right now - and consuming the ticket, so the generation that
+  // really runs the new code never gets to speak.
+  const captured = mount();
+  const { dir, ticket: staged } = stageTicket(captured, { ticketId: '20261001T221500-0011', hostPid: process.pid, createdAt: Date.now() });
+  writeJsonAtomic(join(dir, FILES.ready), { v: 1, readyAt: Date.now() });
+  // This process is alive, which is all the guard asks of a restarter process.
+  appendJsonLine(join(dir, FILES.log), { ts: Date.now(), phase: 'launched', actor: 'host', restarterPid: process.pid });
+
+  const retry = await callRoute(captured, 'deliverRetry', { ticketId: staged.ticketId });
+  assert.equal(retry.body.result.ok, false);
+  assert.equal(retry.body.result.error.code, 'restart-in-flight');
+  assert.equal(captured.prompts.length, 0, 'no message may be sent while the outcome is unknown');
+  assert.equal(existsSync(join(dir, FILES.delivered)), false);
+  assert.equal(existsSync(join(dir, FILES.boot)), false, 'a deferred attempt writes no boot record either');
+  assert.match(readFileSync(join(dir, FILES.log), 'utf8'), /delivery-deferred/);
+
+  // Deferring is not dropping: the ticket is still offered, so the watchdog and
+  // the page keep asking and a later attempt gets its chance.
+  const status = await callRoute(captured, 'status', {});
+  assert.deepEqual(status.body.result.value.undeliveredTickets, [staged.ticketId]);
+});
+
+test('a restart whose restarter is gone is reported as one that did not happen', async () => {
+  const captured = mount();
+  const { dir, ticket: staged } = stageTicket(captured, { ticketId: '20261001T221500-0012', hostPid: process.pid, createdAt: Date.now() });
+  writeJsonAtomic(join(dir, FILES.ready), { v: 1, readyAt: Date.now() });
+  appendJsonLine(join(dir, FILES.log), { ts: Date.now(), phase: 'launched', actor: 'host', restarterPid: 999_999_999 });
+
+  const retry = await callRoute(captured, 'deliverRetry', { ticketId: staged.ticketId });
+  assert.equal(retry.body.result.ok, true);
+  assert.equal(JSON.parse(readFileSync(join(dir, FILES.boot), 'utf8')).hostPid, process.pid, 'the same generation is the honest answer here');
+
+  const text = captured.prompts[0].request.content[0].text;
+  assert.match(text, /did NOT happen/, 'the session has to be told the restart never happened');
+  assert.match(text, new RegExp(`${process.pid} \\(unchanged\\)`));
+});
+
+test('with no restarter process id recorded, the outcome is deferred only inside the restart budget', async () => {
+  const captured = mount();
+
+  const young = stageTicket(captured, { ticketId: '20261001T221500-0013', hostPid: process.pid, createdAt: Date.now() });
+  const deferred = await callRoute(captured, 'deliverRetry', { ticketId: young.ticket.ticketId });
+  assert.equal(deferred.body.result.error.code, 'restart-in-flight', 'a restart that may still be starting must not be reported yet');
+
+  // Past the restart's own budget a restart that was going to finish has finished,
+  // so the same silence is now evidence that nothing is going to happen.
+  const old = stageTicket(captured, { ticketId: '20261001T221500-0014', hostPid: process.pid, createdAt: Date.now() - 10 * 60_000 });
+  const delivered = await callRoute(captured, 'deliverRetry', { ticketId: old.ticket.ticketId });
+  assert.equal(delivered.body.result.ok, true);
+  assert.match(captured.prompts.at(-1).request.content[0].text, /did NOT happen/);
+});
+
+test('the Chinese message says the same thing, in both directions', async () => {
+  const captured = mount();
+  const saved = process.env.DSH_LOCALE;
+  process.env.DSH_LOCALE = 'zh-CN';
+  try {
+    const later = stageTicket(captured, { ticketId: '20261001T221500-0015', hostPid: 22412 });
+    await callRoute(captured, 'deliverRetry', { ticketId: later.ticket.ticketId });
+    const restarted = captured.prompts.at(-1).request.content[0].text;
+    assert.match(restarted, new RegExp(`原为 22412 -> 现为 ${process.pid}`));
+    assert.equal(restarted.includes('未变化'), false, '一次真实重启不能报「未变化」');
+
+    const same = stageTicket(captured, { ticketId: '20261001T221500-0016', hostPid: process.pid, createdAt: Date.now() - 10 * 60_000 });
+    await callRoute(captured, 'deliverRetry', { ticketId: same.ticket.ticketId });
+    const notRestarted = captured.prompts.at(-1).request.content[0].text;
+    assert.match(notRestarted, /重启并没有发生/);
+    assert.match(notRestarted, new RegExp(`${process.pid} （未变化）`));
+  } finally {
+    if (saved === undefined) delete process.env.DSH_LOCALE;
+    else process.env.DSH_LOCALE = saved;
+  }
+});
+
+test('process liveness answers three ways, so "gone" can be told from "cannot be told"', () => {
+  assert.equal(processAlive(process.pid), true);
+  assert.equal(processAlive(999_999_999), false);
+  // Not "dead": a pid that cannot be inspected, or is not a process id at all,
+  // must never be read as proof that a restart is over.
+  assert.equal(processAlive(0), undefined);
+  assert.equal(processAlive(undefined), undefined);
+});
+
+test('the deferral budget covers every wait the restarter itself performs', () => {
+  assert.equal(restarterBudgetMs({ deadlineMs: 1_000, gracefulMs: 2_000, bootMs: 3_000 }), 1_000 + 2_000 + RESTARTER_GONE_WAIT_MS + 3_000 + 5_000);
+  assert.equal(restarterBudgetMs({}), 90_000 + 15_000 + RESTARTER_GONE_WAIT_MS + 120_000 + 5_000);
+
+  // The one wait the restarter does not take from the ticket must not drift: if
+  // the script's own wait grows, this budget has to grow with it.
+  const script = readFileSync(new URL('../tools/restarter.ps1', import.meta.url), 'utf8');
+  assert.match(script, new RegExp(`Wait-Until -TimeoutMs ${RESTARTER_GONE_WAIT_MS}`), 'restarter.ps1 must still wait that long for the old instance to disappear');
+});
+
+test('the restarter is launched with its window hidden', () => {
+  const args = restarterArgs('C:\\restarter.ps1', 'C:\\ticket');
+  // A visible console window is a thing a person can close or Ctrl+C, and either
+  // kills the restart after DSH was asked to close and before it was started again.
+  const at = args.indexOf('-WindowStyle');
+  assert.ok(at >= 0, 'the launch must ask for a hidden window');
+  assert.equal(args[at + 1], 'Hidden');
+  // And the rest of the argument list still says what the script needs to be told.
+  assert.equal(args[args.indexOf('-File') + 1], 'C:\\restarter.ps1');
+  assert.equal(args[args.indexOf('-TicketDir') + 1], 'C:\\ticket');
+  assert.equal(args.includes('-NoInteractive'), false);
+
+  // The restarter records what its own console looked like, so "the window is
+  // hidden" is evidence in the ticket rather than a promise in a comment.
+  const source = readFileSync(new URL('../tools/restarter.ps1', import.meta.url), 'utf8');
+  assert.match(source, /consoleWindowVisible = \$script:ConsoleWindowVisible/);
+  assert.match(source, /GetConsoleWindow\(\)/);
 });
 
 test('the private route answers the browser half and refuses what it cannot serve', async () => {

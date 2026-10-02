@@ -49,6 +49,9 @@ $script:TicketDir = (Resolve-Path -LiteralPath $TicketDir).Path
 $script:LogPath = Join-Path $script:TicketDir 'restarter.log'
 $script:ClosedGracefully = $false
 $script:Forced = $false
+# When the new instance was asked for. The boot record that proves the restart has
+# to have been written after this, or by a different Host process: see step 6.
+$script:RelaunchAt = 0
 
 # Every file this script reads or writes is UTF-8 without a byte-order mark, which
 # is what the Host writes and what the Host expects to read back. Windows
@@ -171,6 +174,9 @@ namespace DshRestart
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetConsoleWindow();
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
@@ -343,13 +349,31 @@ try {
 catch {
     $inJob = $null
 }
+# Whether this process put a window on somebody's desktop, recorded rather than
+# assumed. A restarter is a console program, so a visible window is a thing a
+# person can close or Ctrl+C - and either kills the restart between "DSH was asked
+# to close" and "DSH was started again". The task is asked for a hidden window by
+# both the creating primitive and the launch arguments; this line is the evidence
+# that it worked on this machine.
+$script:ConsoleWindow = [IntPtr]::Zero
+$script:ConsoleWindowVisible = $null
+try {
+    Initialize-Native
+    $script:ConsoleWindow = [DshRestart.Native]::GetConsoleWindow()
+    $script:ConsoleWindowVisible = [bool][DshRestart.Native]::IsWindowVisible($script:ConsoleWindow)
+}
+catch {
+    # A missing measurement must never stop a restart that is otherwise ready.
+}
 Write-Trail -Phase 'identity' -Detail 'recorded the restarter process facts' -Extra @{
-    inJob      = $inJob
-    shellPid   = $shellPid
-    hostPid    = $hostPid
-    port       = $port
-    appPath    = [string]$script:Ticket.appPath
-    primitive  = [string]$script:Ticket.primitive
+    inJob                = $inJob
+    shellPid             = $shellPid
+    hostPid              = $hostPid
+    port                 = $port
+    appPath              = [string]$script:Ticket.appPath
+    primitive            = [string]$script:Ticket.primitive
+    consoleWindowVisible = $script:ConsoleWindowVisible
+    hasConsoleWindow     = ($script:ConsoleWindow -ne [IntPtr]::Zero)
 }
 
 # --- 1. readiness gate ------------------------------------------------------
@@ -471,6 +495,7 @@ $arguments = ''
 if ($null -ne $script:Ticket.appArgs) { $arguments = (@($script:Ticket.appArgs) -join ' ') }
 
 try {
+    $script:RelaunchAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if ($arguments) {
         $process = Start-Process -FilePath $appPath -ArgumentList $arguments -WorkingDirectory $appCwd -PassThru
     }
@@ -485,26 +510,69 @@ catch {
 }
 
 # --- 6. wait for the new generation to prove itself -------------------------
+# The file existing is not the proof. The generation this script replaced writes
+# the same file whenever it delivers a resume message while it is still alive, so
+# "boot.json is there" can be true before anything has been restarted - accepting
+# it produces a receipt claiming a restart the old instance never performed. What
+# proves a new generation is the record's own identity: a different Host process,
+# or one that started after this script asked for the relaunch. A record written by
+# the replaced generation is named on the trail and waited past.
 $bootPath = Join-Path $script:TicketDir 'boot.json'
-$booted = Wait-Until -TimeoutMs $bootMs -IntervalMs 500 -Condition { Test-Path -LiteralPath $bootPath }
+$script:Boot = $null
+$script:RejectedBootHostPid = $null
 
-$boot = $null
-if ($booted) {
+function Read-BootRecord {
     # Same reason as the ticket: read it as UTF-8 rather than letting the engine
     # pick. Failing here costs the receipt its fingerprint, which is the evidence a
     # reader most wants, so it must not depend on the machine's code page.
-    try { $boot = [System.IO.File]::ReadAllText($bootPath, $script:Utf8NoBom) | ConvertFrom-Json } catch { $boot = $null }
+    if (-not (Test-Path -LiteralPath $bootPath)) { return $null }
+    try { return [System.IO.File]::ReadAllText($bootPath, $script:Utf8NoBom) | ConvertFrom-Json } catch { return $null }
 }
+
+$booted = Wait-Until -TimeoutMs $bootMs -IntervalMs 500 -Condition {
+    $candidate = Read-BootRecord
+    if ($null -eq $candidate) { return $false }
+    $candidateHostPid = 0
+    if ($null -ne $candidate.hostPid) { $candidateHostPid = [int]$candidate.hostPid }
+    $candidateStartedAt = 0
+    if ($null -ne $candidate.startedAt) { $candidateStartedAt = [long]$candidate.startedAt }
+    if ($candidateHostPid -ne $hostPid -or $candidateStartedAt -gt $script:RelaunchAt) {
+        $script:Boot = $candidate
+        return $true
+    }
+    if ($script:RejectedBootHostPid -ne $candidateHostPid) {
+        $script:RejectedBootHostPid = $candidateHostPid
+        # Out-Null because Write-Trail writes to the pipeline as well as the trail,
+        # and this runs inside the condition: an emitted line would make the
+        # condition's value a non-empty array, which PowerShell reads as "true".
+        Write-Trail -Phase 'boot-stale-ignored' -Detail "the boot record present was written by pid $candidateHostPid, the generation this script replaced, so it is not proof that a new one started" -Extra @{
+            staleHostPid   = $candidateHostPid
+            staleStartedAt = $candidateStartedAt
+            relaunchAt     = $script:RelaunchAt
+        } | Out-Null
+    }
+    return $false
+}
+
+$boot = $script:Boot
 
 if ($booted) {
     Write-Receipt -Phase 'done' -Reason 'the new generation wrote its boot record' -Extra @{
         bootedAt            = $(if ($boot) { [long]$boot.bootedAt } else { $null })
         bootHostPid         = $(if ($boot) { [int]$boot.hostPid } else { $null })
         previousHostPid     = $hostPid
+        relaunchAt          = $script:RelaunchAt
         fingerprint         = $(if ($boot) { $boot.moduleHash } else { $null })
     } | Out-Null
     exit 0
 }
 
-Write-Receipt -Phase 'failed' -Reason "the executable was started, but no boot record appeared within $bootMs ms; the new instance may have failed to start, or the plugin may not have loaded in it" | Out-Null
+$staleDetail = ''
+if ($null -ne $script:RejectedBootHostPid) {
+    $staleDetail = " The boot record that was present had been written by pid $($script:RejectedBootHostPid), the generation this script replaced, so it was not accepted as proof."
+}
+Write-Receipt -Phase 'failed' -Reason "the executable was started, but no boot record from a new generation appeared within $bootMs ms; the new instance may have failed to start, or the plugin may not have loaded in it.$staleDetail" -Extra @{
+    relaunchAt       = $script:RelaunchAt
+    staleBootHostPid = $script:RejectedBootHostPid
+} | Out-Null
 exit 10

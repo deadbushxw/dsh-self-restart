@@ -53,6 +53,24 @@ test('the WMI script checks the return code instead of assuming success', () => 
   assert.equal(/CurrentDirectory/.test(withoutCwd), false);
 });
 
+test('the WMI script asks for a hidden window, and still creates the process if it cannot', () => {
+  const script = wmiCreateScript({ commandLine: 'app.exe', cwd: 'C:\\work' });
+  // Hidden through the startup information. This is what keeps a restarter's
+  // console window off somebody's desktop, where a stray Ctrl+C or a closed window
+  // kills the restart between "DSH was asked to close" and "DSH was started again".
+  assert.match(script, /New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly/);
+  assert.match(script, /ShowWindow = \[uint16\]0/);
+  assert.match(script, /ProcessStartupInformation/);
+  // The request is best-effort, and the fallback is deliberate: a deployment that
+  // cannot build the startup record still gets its process, and the restarter
+  // records in its own trail what its console looked like.
+  assert.match(script, /\$startupInfo = \$null/);
+  assert.match(script, /if \(\$null -ne \$startupInfo\)/);
+  assert.match(script, /Invoke-CimMethod -ClassName Win32_Process -MethodName Create/);
+  // `$args` is an automatic variable, so the creation arguments must not use it.
+  assert.equal(/\$args = /.test(script), false);
+});
+
 test('the scheduled-task script registers, runs and removes the task', () => {
   const script = scheduledTaskScript({ taskName: 'probe-1', commandLine: 'app.exe -x', cwd: 'C:\\work' });
   assert.match(script, /schtasks \/Create/);
