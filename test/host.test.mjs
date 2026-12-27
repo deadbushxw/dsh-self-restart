@@ -920,6 +920,53 @@ test('the route fails closed when the connection cannot vet the caller', async (
   assert.equal(response.code, 403, 'a route that cannot prove who is calling it must not answer');
 });
 
+test('the route accepts a WebServer-admitted owner Peer on DSH 0.4+ and refuses aborted or non-owner peers', async () => {
+  const { routes } = mount({ connection: {} });
+  const handler = routes[0].handler;
+  const makeReq = () => {
+    const text = JSON.stringify({ type: 'client-request', rpcId: 'r-peer', method: 'hello', payload: {} });
+    const req = {
+      method: 'POST',
+      url: `${CHANNEL}/hello`,
+      headers: { 'content-type': 'application/json' },
+      on: (event, listener) => {
+        if (event === 'data') listener(Buffer.from(text));
+        if (event === 'end') listener();
+        return req;
+      },
+      destroy: () => {},
+    };
+    return req;
+  };
+
+  const allowed = {};
+  await handler(
+    makeReq(),
+    { writeHead: (code) => { allowed.code = code; }, end: (body) => { allowed.body = JSON.parse(body); } },
+    { principal: { kind: 'owner' }, signal: new AbortController().signal },
+  );
+  assert.equal(allowed.code, 200);
+  assert.equal(allowed.body.result.ok, true);
+
+  const abortedController = new AbortController();
+  abortedController.abort();
+  const aborted = {};
+  await handler(
+    makeReq(),
+    { writeHead: (code) => { aborted.code = code; }, end: () => {} },
+    { principal: { kind: 'owner' }, signal: abortedController.signal },
+  );
+  assert.equal(aborted.code, 401);
+
+  const nonOwner = {};
+  await handler(
+    makeReq(),
+    { writeHead: (code) => { nonOwner.code = code; }, end: () => {} },
+    { principal: { kind: 'guest' }, signal: new AbortController().signal },
+  );
+  assert.equal(nonOwner.code, 403);
+});
+
 test('the route refuses a caller the connection rejects, and a body it cannot read', async () => {
   const rejecting = mount({ connection: { requestRejection: () => 403 } });
   const rejectingHandler = rejecting.routes[0].handler;
